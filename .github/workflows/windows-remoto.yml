@@ -1,0 +1,74 @@
+<powershell>
+# ============================================================
+# PC remoto com GPU na AWS (EC2 g4dn, Windows Server)
+# Cole este script em: Launch instance > Advanced details > User data
+# ============================================================
+$ErrorActionPreference = 'Continue'
+$log = 'C:\setup-log.txt'
+Start-Transcript -Path $log -Append
+
+# ---- EDITE AQUI ----
+$TS_KEY  = 'tskey-COLE-SUA-CHAVE-AQUI'
+$NOME_PC = 'pc-gpu'
+$USUARIO = 'Rafael'
+$SENHA   = 'TroqueEstaSenha#2026'
+# --------------------
+
+# 1) Usuário + RDP
+$sec = ConvertTo-SecureString $SENHA -AsPlainText -Force
+if (Get-LocalUser -Name $USUARIO -ErrorAction SilentlyContinue) {
+  Set-LocalUser -Name $USUARIO -Password $sec
+} else {
+  New-LocalUser -Name $USUARIO -Password $sec -FullName $USUARIO -PasswordNeverExpires -AccountNeverExpires | Out-Null
+}
+Add-LocalGroupMember -Group 'Administrators' -Member $USUARIO -ErrorAction SilentlyContinue
+Add-LocalGroupMember -Group 'Remote Desktop Users' -Member $USUARIO -ErrorAction SilentlyContinue
+Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name fDenyTSConnections -Value 0
+Enable-NetFirewallRule -DisplayGroup 'Remote Desktop' -ErrorAction SilentlyContinue
+Set-Service -Name TermService -StartupType Automatic
+Start-Service -Name TermService -ErrorAction SilentlyContinue
+
+# 2) Tailscale
+$msi = Join-Path $env:TEMP 'tailscale.msi'
+Invoke-WebRequest -UseBasicParsing -Uri 'https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi' -OutFile $msi
+Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /quiet /norestart" -Wait
+$ts = 'C:\Program Files\Tailscale\tailscale.exe'
+Set-Service -Name Tailscale -StartupType Automatic
+Start-Service -Name Tailscale -ErrorAction SilentlyContinue
+Start-Sleep -Seconds 10
+for ($i = 1; $i -le 5; $i++) {
+  & $ts up --auth-key="$TS_KEY" --hostname="$NOME_PC" --accept-routes --unattended --reset --timeout=60s
+  if ($LASTEXITCODE -eq 0) { break }
+  Start-Sleep -Seconds 10
+}
+
+# 3) Driver NVIDIA (precisa de IAM role com leitura do bucket ec2-windows-nvidia-drivers)
+try {
+  $dest = 'C:\nvidia'
+  New-Item -ItemType Directory -Force -Path $dest | Out-Null
+  $objs = Get-S3Object -BucketName ec2-windows-nvidia-drivers -KeyPrefix 'latest' -Region us-east-1
+  foreach ($o in $objs) {
+    $local = Join-Path $dest (Split-Path $o.Key -Leaf)
+    Copy-S3Object -BucketName ec2-windows-nvidia-drivers -Key $o.Key -LocalFile $local -Region us-east-1 | Out-Null
+  }
+  $drv = Get-ChildItem $dest -Filter '*.exe' | Select-Object -First 1
+  if ($drv) { Start-Process $drv.FullName -ArgumentList '/s /noreboot' -Wait }
+} catch {
+  Write-Host "Falha no driver NVIDIA: $_"
+}
+
+# 4) Chocolatey + Blender (com GPU real, não precisa de Mesa)
+Set-ExecutionPolicy Bypass -Scope Process -Force
+[System.Net.ServicePointManager]::SecurityProtocol = 3072
+Invoke-Expression ((New-Object System.Net.WebClient).DownloadString('https://community.chocolatey.org/install.ps1'))
+& "$env:ProgramData\chocolatey\bin\choco.exe" install blender -y --no-progress
+
+# 5) Epic Games Launcher (para baixar o Unreal Engine 5)
+$epic = Join-Path $env:TEMP 'EpicInstaller.msi'
+Invoke-WebRequest -UseBasicParsing -Uri 'https://launcher-public-service-prod06.ol.epicgames.com/launcher/api/installer/download/EpicGamesLauncherInstaller.msi' -OutFile $epic
+Start-Process msiexec.exe -ArgumentList "/i `"$epic`" /qn /norestart" -Wait
+
+Write-Host 'Setup concluído. Reiniciando para ativar o driver...'
+Stop-Transcript
+Restart-Computer -Force
+</powershell>
